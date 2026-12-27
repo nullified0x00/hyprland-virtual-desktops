@@ -6,19 +6,23 @@
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/ipc/s1/S1.hpp>
 #include <hyprland/src/ipc/s2/S2.hpp>
+#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 
 #include "globals.hpp"
 #include "VirtualDeskManager.hpp"
 #include "utils.hpp"
 #include "sticky_apps.hpp"
 #include "lua_bindings.hpp"
-#include "dispatchers.hpp"
+#include "actions.hpp"
 
 #include <plugins/PluginAPI.hpp>
 #include <src/desktop/DesktopTypes.hpp>
 #include <src/desktop/state/WindowState.hpp>
 #include <src/desktop/state/GlobalWindowController.hpp>
 #include <src/desktop/state/FocusState.hpp>
+#include <charconv>
+#include <chrono>
+#include <ranges>
 #include <unordered_set>
 #include <vector>
 
@@ -27,6 +31,7 @@ using namespace Hyprutils::Memory;
 static CHyprSignalListener           onWorkspaceChangeHook   = nullptr;
 static CHyprSignalListener           onWindowOpenHook        = nullptr;
 static CHyprSignalListener           onConfigReloadedHook    = nullptr;
+static CHyprSignalListener           onConfigPreReloadHook   = nullptr;
 static CHyprSignalListener           onPreMonitorAddedHook   = nullptr;
 static CHyprSignalListener           onMonitorAddedHook      = nullptr;
 static CHyprSignalListener           onPreMonitorRemovedHook = nullptr;
@@ -36,145 +41,135 @@ std::unique_ptr<VirtualDeskManager>  manager = std::make_unique<VirtualDeskManag
 std::vector<StickyApps::SStickyRule> stickyRules;
 bool                                 notifiedInit          = false;
 bool                                 monitorLayoutChanging = false;
+// Names set with the Lua `set_names` function; applied over `names`.
+static std::unordered_map<int, std::string> luaNames;
+// The names applied from `names` and `set_names` last time, so names removed
+// from the config can be dropped. Names given on the fly (`vdesk("coding")`)
+// are not in here and stay.
+static std::unordered_map<int, std::string> configuredNames;
 
-void                                 parseNamesConf(const std::string& _conf) {
-    std::string conf = _conf;
-    size_t      pos;
-    size_t      delim;
-    std::string rule;
-    try {
-        while ((pos = conf.find(',')) != std::string::npos) {
-            rule = conf.substr(0, pos);
-            if ((delim = rule.find(':')) != std::string::npos) {
-                int vdeskId                     = std::stoi(rule.substr(0, delim));
-                manager->vdeskNamesMap[vdeskId] = rule.substr(delim + 1);
+// `names` is "id:name, id:name, ...".
+void parseNamesConf(const std::string& conf) {
+    std::unordered_map<int, std::string> names;
+    bool                                 malformed = false;
+    if (conf != "unset") {
+        for (const auto part : std::views::split(conf, ',')) {
+            const auto rule = trim(std::string{part.begin(), part.end()});
+            if (rule.empty())
+                continue;
+            const auto delim = rule.find(':');
+            const auto idStr = trim(rule.substr(0, delim));
+            const auto name  = delim == std::string::npos ? "" : trim(rule.substr(delim + 1));
+            int        id    = 0;
+            auto [ptr, ec]   = std::from_chars(idStr.data(), idStr.data() + idStr.size(), id);
+            if (ec != std::errc{} || ptr != idStr.data() + idStr.size() || id < 1 || id > MAX_VDESK_ID || name.empty() || isNumeric(name)) {
+                malformed = true;
+                continue;
             }
-            conf.erase(0, pos + 1);
+            names[id] = name;
         }
-        if ((delim = conf.find(':')) != std::string::npos) {
-            int vdeskId                     = std::stoi(conf.substr(0, delim));
-            manager->vdeskNamesMap[vdeskId] = conf.substr(delim + 1);
-        }
-        // Update current vdesk names
-        for (auto const& [i, vdesk] : manager->vdesksMap) {
-            vdesk->name = manager->vdeskNamesMap[i];
-        }
-    } catch (std::exception const& ex) {
+    }
+    for (const auto& [vdeskId, name] : luaNames)
+        names[vdeskId] = name;
+
+    for (const auto& [vdeskId, _] : configuredNames) {
+        if (names.contains(vdeskId))
+            continue;
+        if (manager->vdesksMap.contains(vdeskId))
+            manager->vdeskNamesMap[vdeskId] = std::to_string(vdeskId);
+        else
+            manager->vdeskNamesMap.erase(vdeskId);
+    }
+    for (const auto& [vdeskId, name] : names)
+        manager->vdeskNamesMap[vdeskId] = name;
+    configuredNames = std::move(names);
+
+    for (auto const& [i, vdesk] : manager->vdesksMap)
+        vdesk->name = manager->vdeskNamesMap[i];
+
+    if (malformed) {
+        printLog(std::format("malformed names config '{}', expected \"id:name, id:name, ...\"", conf), Log::ERR);
         // #aa1245
         HyprlandAPI::addNotification(PHANDLE, "Syntax error in your virtual-desktops names config", CHyprColor{4289335877}, 8000);
     }
 }
 
-Hyprlang::CParseResult parseStickyRule(const char* command, const char* value) {
-    Hyprlang::CParseResult  result;
-    StickyApps::SStickyRule rule;
-    std::string             value_str = value;
-    if (!StickyApps::parseRule(value_str, rule, manager)) {
-        std::string err = std::format("Error in your sticky rule: {}", value);
-        result.setError(err.c_str());
-    } else {
-        stickyRules.push_back(rule);
-    }
-    return result;
+static SDispatchResult fail(std::string error) {
+    printLog(error, Log::WARN);
+    return SDispatchResult{.success = false, .error = std::move(error)};
 }
 
-SDispatchResult virtualDeskDispatch(std::string arg) {
-    manager->changeActiveDesk(arg, true);
-    return SDispatchResult{};
+SDispatchResult Actions::switchDesk(const std::string& desk) {
+    const int vdeskId = manager->resolveDeskId(desk);
+    if (vdeskId < 1)
+        return fail(std::format("invalid vdesk '{}'", desk));
+    manager->changeActiveDesk(vdeskId, true);
+    return {};
 }
 
-SDispatchResult goLastVDeskDispatch(std::string) {
+SDispatchResult Actions::lastDesk() {
+    if (manager->lastDesk < 1)
+        return fail("there is no last visited vdesk");
     manager->lastVisitedDesk();
-    return SDispatchResult{};
+    return {};
 }
 
-SDispatchResult goPrevDeskDispatch(std::string) {
-    manager->prevDesk(false);
-    return SDispatchResult{};
+SDispatchResult Actions::relativeDesk(int delta, bool cycle, bool create, int max) {
+    manager->switchToDesk(manager->relativeDeskId(delta, cycle, create, max));
+    return {};
 }
 
-SDispatchResult goNextVDeskDispatch(std::string) {
-    manager->nextDesk(false);
-    return SDispatchResult{};
+SDispatchResult Actions::moveToDesk(int vdeskId, const std::string& window, bool follow) {
+    if (vdeskId < 1)
+        return fail("target vdesk not found");
+    if (!manager->moveWindowToDesk(vdeskId, window))
+        return fail(window.empty() ? "no focused window to move" : std::format("no window matches '{}'", window));
+    if (follow)
+        manager->switchToDesk(vdeskId);
+    return {};
 }
 
-SDispatchResult cycleBackwardsDispatch(std::string) {
-    manager->prevDesk(true);
-    return SDispatchResult{};
+SDispatchResult Actions::resetDesk(const std::string& desk) {
+    if (trim(desk).empty()) {
+        printLog("Resetting all vdesks to default layouts");
+        manager->resetAllVdesks();
+    } else {
+        printLog("Resetting vdesk " + desk);
+        if (!manager->resetVdesk(desk))
+            return fail(std::format("vdesk '{}' not found", desk));
+    }
+    manager->applyCurrentVDesk();
+    StickyApps::matchRules(stickyRules, manager);
+    return {};
 }
 
-SDispatchResult cycleVDeskDispatch(std::string) {
-    manager->nextDesk(true);
-    return SDispatchResult{};
+void Actions::setNames(const std::unordered_map<int, std::string>& names) {
+    for (const auto& [vdeskId, name] : names)
+        luaNames[vdeskId] = name;
+    parseNamesConf(config.names->value());
 }
 
-SDispatchResult moveToDeskDispatch(std::string arg) {
-    manager->changeActiveDesk(manager->moveToDesk(arg), true);
-    return SDispatchResult{};
-}
-
-SDispatchResult moveToDeskSilentDispatch(std::string arg) {
-    manager->moveToDesk(arg);
-    return SDispatchResult{};
-}
-
-SDispatchResult moveToLastDeskDispatch(std::string arg) {
-    manager->changeActiveDesk(manager->moveToDesk(arg, manager->lastDesk), true);
-    return SDispatchResult{};
-}
-
-SDispatchResult moveToLastDeskSilentDispatch(std::string arg) {
-    manager->moveToDesk(arg, manager->lastDesk);
-    return SDispatchResult{};
-}
-
-SDispatchResult moveToPrevDeskDispatch(std::string arg) {
-    bool cycle = extractBool(arg);
-    manager->changeActiveDesk(manager->moveToDesk(arg, manager->prevDeskId(cycle)), true);
-    return SDispatchResult{};
-}
-
-SDispatchResult moveToPrevDeskSilentDispatch(std::string arg) {
-    bool cycle = extractBool(arg);
-    manager->moveToDesk(arg, manager->prevDeskId(cycle));
-    return SDispatchResult{};
-}
-
-SDispatchResult moveToNextDeskDispatch(std::string arg) {
-    bool cycle = extractBool(arg);
-    manager->changeActiveDesk(manager->moveToDesk(arg, manager->nextDeskId(cycle)), true);
-    return SDispatchResult{};
-}
-
-SDispatchResult moveToNextDeskSilentDispatch(std::string arg) {
-    bool cycle = extractBool(arg);
-    manager->moveToDesk(arg, manager->nextDeskId(cycle));
-    return SDispatchResult{};
+SDispatchResult Actions::addStickyRule(const std::string& value) {
+    StickyApps::SStickyRule rule;
+    if (!StickyApps::parseRule(value, rule, manager))
+        return fail(std::format("invalid sticky rule '{}' (expected \"window,desk\", e.g. \"class:^(kitty)$,3\")", value));
+    stickyRules.push_back(rule);
+    return {};
 }
 
 std::string printVDeskDispatch(IPC::Socket1::eOutputFormat format, std::string arg) {
-    parseNamesConf(config.names->value());
-
     arg.erase(0, PRINTDESK_DISPATCH_STR.length());
     printLog(std::format("Got {}", arg));
 
     int         vdeskId;
     std::string vdeskName;
-    if (arg.length() > 0) {
-        arg = arg.erase(0, 1); // delete whitespace
-        printLog(std::format("Got {}", arg));
-        try {
-            // maybe id
-            vdeskId   = std::stoi(arg);
-            vdeskName = manager->vdeskNamesMap.at(vdeskId);
-        } catch (std::exception const& ex) {
-            // by name then
-            vdeskId = manager->getDeskIdFromName(arg, false);
-            if (vdeskId < 0)
-                vdeskName = "not found";
-            else
-                vdeskName = manager->vdeskNamesMap[vdeskId];
-        }
+    arg = trim(arg);
+    if (!arg.empty()) {
+        vdeskId = manager->resolveDeskId(arg, false);
+        if (vdeskId > 0 && manager->vdeskNamesMap.contains(vdeskId))
+            vdeskName = manager->vdeskNamesMap[vdeskId];
+        else
+            vdeskName = "not found";
     } else {
         vdeskId   = manager->activeVdesk()->id;
         vdeskName = manager->activeVdesk()->name;
@@ -190,93 +185,45 @@ std::string printVDeskDispatch(IPC::Socket1::eOutputFormat format, std::string a
         "name": "{}"
     }}
 }})#",
-                           vdeskId, vdeskName);
+                           vdeskId, escapeJSONStrings(vdeskName));
     }
     return "";
 }
 
 std::string printStateDispatch(IPC::Socket1::eOutputFormat format, std::string arg) {
+    const auto  infos = manager->deskInfos();
     std::string out;
-    int         entries = 0;
+
+    auto        joinWorkspaces = [](const SVdeskInfo& info) {
+        std::string workspaces;
+        for (size_t i = 0; i < info.workspaces.size(); i++)
+            workspaces += std::format("{}{}", i ? ", " : "", info.workspaces[i]);
+        return workspaces;
+    };
 
     if (format == IPC::Socket1::FORMAT_NORMAL) {
         out += "Virtual desks\n";
-
-        for (auto const& [vdeskId, desk] : manager->vdesksMap) {
-            unsigned int windows = 0;
-            std::string  workspaces;
-            bool         first = true;
-            for (auto const& [desc, workspaceId] : desk->activeLayout(manager->conf)) {
-                auto workspace = State::workspaceState()->query().numbered(Workspace::SWorkspaceNumberedID{workspaceId}).run();
-                if (workspace) {
-                    windows += workspace->getWindowCount();
-                }
-                if (!first)
-                    workspaces += ", ";
-                else
-                    first = false;
-                workspaces += std::format("{}", workspaceId);
-            }
-            out += std::format("- {}: {}\n  Focused: {}\n  Populated: {}\n  Workspaces: {}\n  Windows: {}\n\n", desk->name, desk->id, manager->activeVdesk().get() == desk.get(),
-                               windows > 0, workspaces, windows);
-            entries++;
-        }
-        for (const auto& [vdeskId, name] : manager->vdeskNamesMap) {
-            if (manager->vdesksMap.contains(vdeskId))
-                continue;
-            out += std::format("- {}: {}\n  Focused: false\n  Populated: false\n  Workspaces: \n  Windows: 0\n\n", name, vdeskId);
-            entries++;
-        }
-
+        for (const auto& info : infos)
+            out += std::format("- {}: {}\n  Focused: {}\n  Populated: {}\n  Workspaces: {}\n  Windows: {}\n\n", info.name, info.id, info.active, info.windows > 0,
+                               joinWorkspaces(info), info.windows);
         // remove last newline
-        if (entries > 0)
+        if (!infos.empty())
             out.pop_back();
     } else if (format == IPC::Socket1::FORMAT_JSON) {
         std::string vdesks;
-        for (auto const& [vdeskId, desk] : manager->vdesksMap) {
-            unsigned int windows = 0;
-            std::string  workspaces;
-            bool         first = true;
-            for (auto const& [desc, workspaceId] : desk->activeLayout(manager->conf)) {
-                auto workspace = State::workspaceState()->query().numbered(Workspace::SWorkspaceNumberedID{workspaceId}).run();
-                if (workspace) {
-                    windows += workspace->getWindowCount();
-                }
-                if (!first)
-                    workspaces += ", ";
-                else
-                    first = false;
-                workspaces += std::format("{}", workspaceId);
-            }
+        for (size_t i = 0; i < infos.size(); i++) {
+            const auto& info = infos[i];
             vdesks += std::format(
-                R"#({{
+                R"#({}{{
     "id": {},
     "name": "{}",
     "focused": {},
     "populated": {},
     "workspaces": [{}],
     "windows": {}
-}},)#",
-                vdeskId, desk->name, manager->activeVdesk().get() == desk.get(), windows > 0, workspaces, windows);
-            entries++;
+}})#",
+                i ? "," : "", info.id, escapeJSONStrings(info.name), info.active, info.windows > 0, joinWorkspaces(info), info.windows);
         }
-        for (const auto& [vdeskId, name] : manager->vdeskNamesMap) {
-            if (manager->vdesksMap.contains(vdeskId))
-                continue;
-            vdesks += std::format(
-                R"#({{
-    "id": {},
-    "name": "{}",
-    "focused": false,
-    "populated": false,
-    "workspaces": [],
-    "windows": 0
-}},)#",
-                vdeskId, name);
-            entries++;
-        }
-        // remove last , since this wouldn't be valid json
-        vdesks.pop_back();
         out += std::format(R"#([{}])#", vdesks);
     }
     return out;
@@ -284,52 +231,85 @@ std::string printStateDispatch(IPC::Socket1::eOutputFormat format, std::string a
 
 std::string printLayoutDispatch(IPC::Socket1::eOutputFormat format, std::string arg) {
     auto        activeDesk = manager->activeVdesk();
-    auto        layout     = activeDesk->activeLayout(manager->conf);
+    auto        layout     = manager->layoutInfo(activeDesk->id);
     std::string out;
     if (format == IPC::Socket1::FORMAT_NORMAL) {
         out += std::format("Active desk: {}\nActive layout size: {};\nMonitors:", activeDesk->name, layout.size());
-        for (auto const& [desc, wid] : layout) {
-            auto mon = findMonitorByDesc(desc);
-            out += std::format("\n\t{}; Workspace {}", mon ? escapeJSONStrings(mon->m_name) : desc, wid);
-        }
+        for (const auto& entry : layout)
+            out += std::format("\n\t{}; Workspace {}", entry.monitor, entry.workspace);
     } else if (format == IPC::Socket1::FORMAT_JSON) {
         out += std::format(R"#({{
             "activeDesk": "{}",
             "activeLayoutSize": {},
             "monitors": [
                 )#",
-                           activeDesk->name, layout.size());
-        size_t index = 0;
-        for (auto const& [desc, wid] : layout) {
-            auto mon = findMonitorByDesc(desc);
-            out += std::format(R"#({{
+                           escapeJSONStrings(activeDesk->name), layout.size());
+        for (size_t i = 0; i < layout.size(); i++) {
+            out += std::format(R"#({}{{
                 "monitorId": {},
                 "workspace": {}
             }})#",
-                               mon ? mon->m_id : -1, wid);
-            if (++index < layout.size())
-                out += ",";
+                               i ? "," : "", layout[i].monitorId, layout[i].workspace);
         }
         out += "]\n}";
     }
     return out;
 }
 
-SDispatchResult resetVDeskDispatch(std::string arg) {
-    if (arg.length() == 0) {
-        printLog("Resetting all vdesks to default layouts");
-        manager->resetAllVdesks();
-    } else {
-        printLog("Resetting vdesk " + arg);
-        manager->resetVdesk(arg);
+// Hyprland can bring a workspace that belongs to another vdesk onto a monitor
+// by itself: an app asking for focus/activation (e.g. relaunching Steam while
+// it already runs on another vdesk), a `workspace` dispatch, a window rule...
+// The active vdesk would then show a mix of its own and foreign workspaces,
+// and any later layout update (e.g. cycleworkspaces) would record the foreign
+// workspace in the active vdesk too: the same workspace then "floats" between
+// vdesks while the replaced one becomes unreachable until `vdeskreset`.
+// Instead, follow the workspace and switch to the vdesk that owns it. This runs
+// deferred, once Hyprland finished its own focus/workspace change.
+static UP<SEventLoopDoLaterLock> pendingFollow;
+
+// A window that a `follow = false` sticky rule just moved to another vdesk.
+// Hyprland focuses new windows, which would pull its (hidden) workspace on
+// screen and make us follow it. Within a short time after the move, undo that
+// instead. Later focus changes (the user focusing the window) follow normally.
+static PHLWINDOWREF                          quietWindow;
+static std::chrono::steady_clock::time_point quietUntil;
+
+static bool isQuietFocus(WORKSPACEID workspaceId) {
+    auto window = quietWindow.lock();
+    if (!window || std::chrono::steady_clock::now() > quietUntil)
+        return false;
+    return window->m_workspace && workspaceNumericID(window->m_workspace) == workspaceId;
+}
+
+static void followForeignWorkspace(WORKSPACEID workspaceId) {
+    if (monitorLayoutChanging || manager->isApplying())
+        return;
+
+    auto workspace = State::workspaceState()->query().numbered(Workspace::SWorkspaceNumberedID{workspaceId}).run();
+    auto monitor   = workspaceMonitor(workspace);
+    // Still on screen? Otherwise something else changed it back meanwhile.
+    if (!monitor || !monitor->m_enabled || monitor->m_activeWorkspace != workspace)
+        return;
+
+    const int owner = manager->workspaceOwner(workspaceId);
+    if (owner < 1 || owner == manager->activeVdesk()->id)
+        return;
+
+    if (isQuietFocus(workspaceId)) {
+        quietWindow.reset();
+        // Put the active vdesk's workspaces back on screen.
+        manager->applyCurrentVDesk();
+        return;
     }
-    manager->applyCurrentVDesk();
-    StickyApps::matchRules(stickyRules, manager);
-    return SDispatchResult{};
+
+    if (isVerbose())
+        printLog(std::format("workspace {} of vdesk {} was focused, following it", workspaceId, owner));
+    manager->switchToDesk(owner);
 }
 
 void onWorkspaceChange(PHLWORKSPACE workspace) {
-    if (monitorLayoutChanging)
+    // Workspace changes the plugin makes itself are already recorded.
+    if (monitorLayoutChanging || manager->isApplying())
         return;
 
     auto monitor = workspaceMonitor(workspace);
@@ -338,19 +318,19 @@ void onWorkspaceChange(PHLWORKSPACE workspace) {
 
     auto vdesk = manager->activeVdesk();
 
-    // A workspace belongs to a single vdesk. A focus pull onto a workspace
-    // owned by another vdesk must not record it in the active vdesk's layout:
-    // otherwise the same workspace ends up in two layouts, and its windows
-    // follow along on every vdesk switch. Only skip workspaces that are
-    // already owned by a *different* vdesk; our own and not-yet-owned
-    // workspaces keep updating the layout as before.
+    // A workspace belongs to a single vdesk. A workspace owned by another
+    // vdesk must not be recorded in the active vdesk's layout: otherwise the
+    // same workspace ends up in two layouts, and its windows follow along on
+    // every vdesk switch. Switch to its vdesk instead (see
+    // followForeignWorkspace). Our own and not-yet-owned workspaces keep
+    // updating the active layout.
     WORKSPACEID workspaceId = workspaceNumericID(workspace);
     if (workspaceId == INVALID_WORKSPACEID)
         return;
 
-    if (manager->isWorkspaceOwnedByOtherVdesk(workspaceId, vdesk->id)) {
-        if (isVerbose())
-            printLog(std::format("not recording workspace {} on vdesk {}: owned by another vdesk", workspaceId, vdesk->id));
+    const int owner = manager->workspaceOwner(workspaceId);
+    if (owner > 0 && owner != vdesk->id) {
+        pendingFollow = g_pEventLoopManager->doLaterLock([workspaceId] { followForeignWorkspace(workspaceId); });
         return;
     }
 
@@ -361,10 +341,15 @@ void onWorkspaceChange(PHLWORKSPACE workspace) {
 }
 
 void onWindowOpen(PHLWINDOW window) {
-    // auto window = std::any_cast<PHLWINDOW>(val);
-    int vdesk = StickyApps::matchRuleOnWindow(stickyRules, manager, window);
-    if (vdesk > 0)
-        manager->changeActiveDesk(vdesk, true);
+    const auto* rule = StickyApps::matchRuleOnWindow(stickyRules, manager, window);
+    if (!rule)
+        return;
+    if (rule->follow) {
+        manager->switchToDesk(rule->vdesk);
+        return;
+    }
+    quietWindow = window;
+    quietUntil  = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
 }
 
 // After a monitor removal the vdesk layouts are recomputed for the new
@@ -466,6 +451,14 @@ void onMonitorAdded(PHLMONITOR monitor) {
     StickyApps::matchRules(stickyRules, manager);
 }
 
+// Sticky rules are re-registered by the config on every reload: drop the old
+// ones first, so rules don't pile up and removed rules stop applying.
+// (Only the Lua config manager emits preReload.)
+void onConfigPreReload() {
+    stickyRules.clear();
+    luaNames.clear();
+}
+
 void onConfigReloaded() {
     if (config.notifyInit->value() && !notifiedInit) {
         HyprlandAPI::addNotification(PHANDLE, "Virtual desk Initialized successfully!", CHyprColor{0.f, 1.f, 1.f, 1.f}, 5000);
@@ -473,6 +466,7 @@ void onConfigReloaded() {
     }
     parseNamesConf(config.names->value());
     manager->loadLayoutConf();
+    reannounceLuaEvents();
 }
 
 static void registerCommand(const std::string& name, bool exact, std::string (*fn)(IPC::Socket1::eOutputFormat, std::string)) {
@@ -511,25 +505,6 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("[virtual-desktops] Version mismatch");
     }
 
-    // Dispatchers
-    HyprlandAPI::addDispatcherV2(PHANDLE, VDESK_DISPATCH_STR, virtualDeskDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, LASTDESK_DISPATCH_STR, goLastVDeskDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, PREVDESK_DISPATCH_STR, goPrevDeskDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, NEXTDESK_DISPATCH_STR, goNextVDeskDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, BACKCYCLE_DISPATCH_STR, cycleBackwardsDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, CYCLEVDESK_DISPATCH_STR, cycleVDeskDispatch);
-
-    HyprlandAPI::addDispatcherV2(PHANDLE, MOVETODESK_DISPATCH_STR, moveToDeskDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, MOVETODESKSILENT_DISPATCH_STR, moveToDeskSilentDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, MOVETOLASTDESK_DISPATCH_STR, moveToLastDeskDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, MOVETOLASTDESKSILENT_DISPATCH_STR, moveToLastDeskSilentDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, MOVETOPREVDESK_DISPATCH_STR, moveToPrevDeskDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, MOVETOPREVDESKSILENT_DISPATCH_STR, moveToPrevDeskSilentDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, MOVETONEXTDESK_DISPATCH_STR, moveToNextDeskDispatch);
-    HyprlandAPI::addDispatcherV2(PHANDLE, MOVETONEXTDESKSILENT_DISPATCH_STR, moveToNextDeskSilentDispatch);
-
-    HyprlandAPI::addDispatcherV2(PHANDLE, RESET_VDESK_DISPATCH_STR, resetVDeskDispatch);
-
     // Configs
     HyprlandAPI::addConfigValueV2(PHANDLE, config.names);
     HyprlandAPI::addConfigValueV2(PHANDLE, config.cycleWorkspaces);
@@ -539,12 +514,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addConfigValueV2(PHANDLE, config.verboseLogging);
     HyprlandAPI::addConfigValueV2(PHANDLE, config.monitorOrder);
 
-    // Keywords
-    HyprlandAPI::addConfigKeyword(PHANDLE, STICKY_RULES_KEYW, parseStickyRule, Hyprlang::SHandlerOptions{});
-
     onWorkspaceChangeHook   = Event::bus()->m_events.workspace.active.listen(onWorkspaceChange);
     onWindowOpenHook        = Event::bus()->m_events.window.open.listen(onWindowOpen);
     onConfigReloadedHook    = Event::bus()->m_events.config.reloaded.listen(onConfigReloaded);
+    onConfigPreReloadHook   = Event::bus()->m_events.config.preReload.listen(onConfigPreReload);
     onPreMonitorAddedHook   = Event::bus()->m_events.monitor.preAdded.listen(onPreMonitorAdded);
     onPreMonitorRemovedHook = Event::bus()->m_events.monitor.preRemoved.listen(onPreMonitorRemoved);
     onMonitorAddedHook      = Event::bus()->m_events.monitor.added.listen(onMonitorAdded);
@@ -552,8 +525,18 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     registerHyprctlCommands();
     registerLuaBindings(PHANDLE);
+    manager->onActiveDeskChanged = [](int id, int previous) { emitVdeskChanged(id, manager->activeVdesk()->name, previous); };
 
     // Initialize first vdesk
     HyprlandAPI::reloadConfig();
-    return {"virtual-desktops", "Virtual desktop like workspaces", "LevMyskin", "2.2.8"};
+    return {"virtual-desktops", "Virtual desktop like workspaces", "LevMyskin", PLUGIN_VERSION.string};
+}
+
+APICALL EXPORT void PLUGIN_EXIT() {
+    // Plugin events are not removed automatically; a later load would fail to
+    // register them again.
+    manager->onActiveDeskChanged = nullptr;
+    pendingFollow.reset();
+    quietWindow.reset();
+    unregisterLuaBindings(PHANDLE);
 }

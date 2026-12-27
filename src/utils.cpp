@@ -11,19 +11,6 @@ void printLog(std::string s, Hyprutils::CLI::eLogLevel level) {
     Log::logger->log(level, "[virtual-desktops] {}", s);
 }
 
-std::string parseMoveDispatch(std::string& arg) {
-    size_t      pos;
-    std::string vdeskName;
-    if ((pos = arg.find(',')) != std::string::npos) {
-        vdeskName = arg.substr(0, pos);
-        arg.erase(0, pos + 1);
-    } else {
-        vdeskName = arg;
-        arg       = "";
-    }
-    return vdeskName;
-}
-
 bool extractBool(std::string& arg) {
     size_t pos;
     bool   cycle = false;
@@ -37,21 +24,17 @@ bool extractBool(std::string& arg) {
     return cycle;
 }
 
-RememberLayoutConf layoutConfFromInt(const int64_t i) {
-    switch (i) {
-        case 0: return RememberLayoutConf::none;
-        case 1: return RememberLayoutConf::size;
-        case 2: return RememberLayoutConf::monitors;
-        default: return RememberLayoutConf::size;
-    }
-}
-
 RememberLayoutConf layoutConfFromString(const std::string& conf) {
-    if (conf == REMEMBER_NONE)
+    const auto value = trim(conf);
+    if (value == REMEMBER_NONE)
         return RememberLayoutConf::none;
-    else if (conf == REMEMBER_SIZE)
-        return RememberLayoutConf::size;
-    return RememberLayoutConf::monitors;
+    if (value == REMEMBER_MONITORS)
+        return RememberLayoutConf::monitors;
+    if (value != REMEMBER_SIZE) {
+        printLog(std::format("invalid rememberlayout '{}' (expected none, size or monitors), using size", conf), Log::ERR);
+        HyprlandAPI::addNotification(PHANDLE, std::format("[virtual-desktops] invalid rememberlayout '{}', using size", conf), CHyprColor{1.0, 0.2, 0.2, 1.0}, 8000);
+    }
+    return RememberLayoutConf::size;
 }
 
 std::vector<PHLMONITOR> currentlyEnabledMonitors(const PHLMONITOR& exclude) {
@@ -113,6 +96,10 @@ PHLMONITOR findMonitorByDesc(const std::string& desc, const PHLMONITOR& exclude)
             return mon;
     }
     return nullptr;
+}
+
+bool isNumeric(const std::string& s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
 }
 
 std::string ltrim(const std::string& s) {

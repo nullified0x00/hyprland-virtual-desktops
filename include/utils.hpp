@@ -23,6 +23,14 @@ constexpr WORKSPACEID INVALID_WORKSPACEID = 0;
 
 const std::string STICKY_RULES_KEYW = "stickyrule";
 
+// Highest vdesk id accepted. Far more than anyone uses, and it keeps workspace
+// id arithmetic ((id - 1) * monitors + 1) and id + step far from overflowing.
+constexpr int MAX_VDESK_ID = 100000;
+
+// Whether `s` is all digits: such a name could never be looked up, since a
+// vdesk given as "2" always means vdesk id 2.
+bool isNumeric(const std::string& s);
+
 const std::string VDESK_DISPATCH_STR = "vdesk";
 
 const std::string MOVETODESK_DISPATCH_STR     = "movetodesk";
@@ -58,11 +66,9 @@ enum RememberLayoutConf {
     monitors = 2
 };
 
-RememberLayoutConf                             layoutConfFromInt(const int64_t);
 RememberLayoutConf                             layoutConfFromString(const std::string& conf);
 void                                           printLog(std::string s, Hyprutils::CLI::eLogLevel level = Log::INFO);
 
-std::string                                    parseMoveDispatch(std::string& arg);
 bool                                           extractBool(std::string& arg);
 std::vector<PHLMONITOR> currentlyEnabledMonitors(const PHLMONITOR& exclude = nullptr);
 

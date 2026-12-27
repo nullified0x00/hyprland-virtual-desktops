@@ -6,6 +6,15 @@
 
 inline HANDLE PHANDLE = nullptr;
 
+// Set by CMakeLists.txt from project(VERSION).
+struct SPluginVersion {
+    int         major;
+    int         minor;
+    int         patch;
+    const char* string;
+};
+inline constexpr SPluginVersion PLUGIN_VERSION = {VD_VERSION_MAJOR, VD_VERSION_MINOR, VD_VERSION_PATCH, VD_VERSION};
+
 struct SConfig {
     SP<Config::Values::CStringValue> names;
     SP<Config::Values::CIntValue>    cycleWorkspaces;

@@ -45,7 +45,8 @@
                 wayland-protocols
                 cairo
                 pango
-                lua
+                lua5_5
+                re2
                 wlroots
                 clang
                 clang-tools

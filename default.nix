@@ -7,11 +7,12 @@
   wayland-protocols,
   cairo,
   pango,
-  lua,
+  lua5_5,
+  re2,
 }:
 gcc14Stdenv.mkDerivation {
   pname = "virtual-desktops";
-  version = "2.2.8";
+  version = "2.3.0";
   src = ./.;
 
   inherit (hyprland) nativeBuildInputs;
@@ -24,7 +25,8 @@ gcc14Stdenv.mkDerivation {
     wayland-protocols
     cairo
     pango
-    lua
+    lua5_5
+    re2
   ]
   ++ hyprland.buildInputs;
 
@@ -48,7 +50,7 @@ gcc14Stdenv.mkDerivation {
   '';
 
   meta = with lib; {
-    homepage = "https://github.com/levnikmyskin/hyprland-virtual-desktops";
+    homepage = "https://github.com/nullified0x00/hyprland-virtual-desktops";
     description = "A plugin for the Hyprland compositor, implementing virtual-desktop functionality.";
     license = licenses.bsd3;
     platforms = platforms.linux;

@@ -4,6 +4,7 @@
 #include <format>
 #include <ranges>
 #include <algorithm>
+#include <charconv>
 #include <hyprland/src/ipc/s2/S2.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <src/desktop/state/GlobalWindowController.hpp>
@@ -20,12 +21,26 @@ const std::shared_ptr<VirtualDesk>& VirtualDeskManager::activeVdesk() {
     return vdesksMap[m_activeDeskKey];
 }
 
-void VirtualDeskManager::changeActiveDesk(std::string& arg, bool apply) {
-    int vdeskId;
-    try {
-        vdeskId = std::stoi(arg);
-    } catch (std::exception const& ex) { vdeskId = getDeskIdFromName(arg); }
+namespace {
+    // Marks the plugin as busy moving workspaces around, so the workspace
+    // change events it triggers itself are not mistaken for user/app actions.
+    struct SApplyingGuard {
+        int& counter;
+        explicit SApplyingGuard(int& c) : counter(c) {
+            ++counter;
+        }
+        ~SApplyingGuard() {
+            --counter;
+        }
+    };
+}
 
+void VirtualDeskManager::changeActiveDesk(std::string& arg, bool apply) {
+    int vdeskId = resolveDeskId(arg);
+    if (vdeskId < 1) {
+        printLog(std::format("invalid vdesk '{}'", arg), Log::WARN);
+        return;
+    }
     changeActiveDesk(vdeskId, apply);
 }
 
@@ -36,10 +51,19 @@ void VirtualDeskManager::changeActiveDesk(int vdeskId, bool apply) {
     }
 
     getOrCreateVdesk(vdeskId);
-    lastDesk        = activeVdesk()->id;
-    m_activeDeskKey = vdeskId;
+    const int previous = activeVdesk()->id;
+    lastDesk           = previous;
+    m_activeDeskKey    = vdeskId;
     if (apply)
         applyCurrentVDesk();
+    if (onActiveDeskChanged)
+        onActiveDeskChanged(vdeskId, previous);
+}
+
+void VirtualDeskManager::switchToDesk(int vdeskId) {
+    if (vdeskId < 1 || vdeskId == activeVdesk()->id)
+        return;
+    changeActiveDesk(vdeskId, true);
 }
 
 void VirtualDeskManager::lastVisitedDesk() {
@@ -50,22 +74,15 @@ void VirtualDeskManager::lastVisitedDesk() {
     changeActiveDesk(lastDesk, true);
 }
 
-void VirtualDeskManager::prevDesk(bool backwardCycle) {
-    changeActiveDesk(prevDeskId(backwardCycle), true);
-}
-
-void VirtualDeskManager::nextDesk(bool cycle) {
-    changeActiveDesk(nextDeskId(cycle), true);
-}
-
 void VirtualDeskManager::applyCurrentVDesk() {
     auto enabled = currentlyEnabledMonitors();
     if (enabled.empty()) {
         printLog("There are no monitors!");
         return;
     }
+    SApplyingGuard guard(m_applying);
     if (isVerbose())
-        printLog("applying vdesk" + activeVdesk()->name);
+        printLog("applying vdesk " + activeVdesk()->name);
     auto         currentMonitor   = getFocusedMonitor();
     auto         layout           = activeVdesk()->activeLayout(conf);
     PHLWORKSPACE focusedWorkspace = nullptr;
@@ -104,73 +121,60 @@ void VirtualDeskManager::applyCurrentVDesk() {
     IPC::Socket2::sock()->postEvent(IPC::Socket2::SEvent{VDESKCHANGE_EVENT_STR, std::to_string(m_activeDeskKey)});
 }
 
-int VirtualDeskManager::moveToDesk(std::string& arg, int vdeskId) {
-    // TODO: this should be improved:
-    //   1. if there's an empty workspace on the specified vdesk, we should move the window there;
-    //   2. we should give a way to specify on which workspace to move the window. It'd be best if user could specify 1,2,3
-    //      and we move the window to the first, second or third monitor on the vdesk (from left to right)
-    if (arg == MOVETODESK_DISPATCH_STR) {
-        // TODO: notify about missing args
-        return -1;
-    }
+bool VirtualDeskManager::moveWindowToDesk(int vdeskId, const std::string& windowSelector) {
+    if (vdeskId < 1)
+        return false;
 
-    if (vdeskId < 1) {
-        auto vdeskName = parseMoveDispatch(arg);
-        try {
-            vdeskId = std::stoi(vdeskName);
-        } catch (std::exception& _) { vdeskId = getDeskIdFromName(vdeskName); }
-    }
+    PHLWINDOW window = nullptr;
+    if (!windowSelector.empty()) {
+        window = Desktop::viewState()->query().selector(windowSelector).runWindow();
+        if (!window) {
+            printLog(std::format("movetodesk: no window matches '{}'", windowSelector), Log::WARN);
+            return false;
+        }
+    } else
+        window = Desktop::focusState()->window();
+    return moveWindowToDesk(vdeskId, window);
+}
 
-    if (isVerbose())
-        printLog("creating new vdesk with id " + std::to_string(vdeskId));
+bool VirtualDeskManager::moveWindowToDesk(int vdeskId, PHLWINDOW window) {
+    if (vdeskId < 1 || !window)
+        return false;
 
     auto vdesk = getOrCreateVdesk(vdeskId);
-
-    // monitor of the target window
-    // if no arg is provided, it's the currently focussed monitor and otherwise
-    // it's the monitor of the window matched by the arg regex
-    PHLMONITORREF monitor = Desktop::focusState()->monitor();
-    PHLWINDOW     window  = nullptr;
-    if (arg != "") {
-        window = Desktop::viewState()->query().selector(arg).runWindow();
-        if (!window) {
-            printLog(std::format("Window {} does not exist???", arg), Log::ERR);
-        } else {
-            monitor = window->m_monitor;
-        }
-    }
 
     const auto& layout = vdesk->activeLayout(conf);
     if (layout.empty()) {
         printLog(std::format("vdesk {} has an empty layout; cannot move window", vdeskId), Log::WARN);
-        return vdeskId;
+        return false;
     }
 
-    // take the first workspace wherever in the layout
-    // and later go for the workspace which is on the same monitor
-    // of the window
-    auto targetDesc = monitor ? monitorDesc(monitor.lock()) : std::string("");
-    auto wid        = layout.begin()->second;
-    for (auto const& [desc, workspace] : layout) {
-        if (!targetDesc.empty() && desc == targetDesc) {
-            wid = workspace;
-        }
-    }
+    // Prefer the vdesk's workspace on the window's monitor, otherwise take
+    // the first workspace of the layout.
+    PHLMONITOR monitor = window->m_monitor.lock();
+    if (!monitor)
+        monitor = Desktop::focusState()->monitor();
+    const auto windowDesc = monitorDesc(monitor);
+    auto       target     = layout.begin();
+    if (!windowDesc.empty() && layout.contains(windowDesc))
+        target = layout.find(windowDesc);
+    const auto& [targetDesc, wid] = *target;
 
     PHLWORKSPACE ws = State::workspaceState()->query().numbered(Workspace::SWorkspaceNumberedID{wid}).run();
-    if (!ws && monitor)
-        ws = State::workspaceState()->createNumbered(Workspace::SWorkspaceNumberedID{wid}, monitor.lock());
-
-    PHLWINDOW win = window;
-    if (!win) {
-        win = Desktop::focusState()->window();
+    if (!ws) {
+        auto wsMonitor = findMonitorByDesc(targetDesc);
+        if (!wsMonitor)
+            wsMonitor = monitor;
+        if (!wsMonitor)
+            return false;
+        ws = State::workspaceState()->createNumbered(Workspace::SWorkspaceNumberedID{wid}, wsMonitor);
     }
+    if (!ws)
+        return false;
 
-    if (win && ws) {
-        Desktop::globalWindowController()->moveWindowToWorkspace(win, ws);
-    }
-
-    return vdeskId;
+    if (window->m_workspace != ws)
+        Desktop::globalWindowController()->moveWindowToWorkspace(window, ws);
+    return true;
 }
 
 int VirtualDeskManager::getDeskIdFromName(const std::string& name, bool createIfNotFound) {
@@ -187,10 +191,27 @@ int VirtualDeskManager::getDeskIdFromName(const std::string& name, bool createIf
             max_key = key;
     }
     if (!found && createIfNotFound) {
-        vdesk = max_key + 1;
+        for (auto const& [key, _] : vdesksMap)
+            max_key = std::max(max_key, key);
+        vdesk = std::max(max_key + 1, 1);
+        if (vdesk > MAX_VDESK_ID)
+            return -1;
+        // Remember the name, so the next lookup finds this same vdesk.
+        vdeskNamesMap[vdesk] = name;
         getOrCreateVdesk(vdesk);
     }
     return vdesk;
+}
+
+int VirtualDeskManager::resolveDeskId(const std::string& desk, bool createIfNotFound) {
+    const auto d = trim(desk);
+    if (d.empty())
+        return -1;
+    int id         = 0;
+    auto [ptr, ec] = std::from_chars(d.data(), d.data() + d.size(), id);
+    if (ptr == d.data() + d.size() && (ec == std::errc{} || ec == std::errc::result_out_of_range))
+        return ec == std::errc{} && id >= 1 && id <= MAX_VDESK_ID ? id : -1;
+    return getDeskIdFromName(d, createIfNotFound);
 }
 
 void VirtualDeskManager::loadLayoutConf() {
@@ -207,7 +228,12 @@ void VirtualDeskManager::cycleWorkspaces() {
     if (!config.cycleWorkspaces->value())
         return;
 
-    auto                              n_monitors     = State::monitorState()->monitors().size();
+    SApplyingGuard guard(m_applying);
+
+    // Only the monitors the plugin manages: disabled monitors and HEADLESS-1
+    // would otherwise count, and could be picked as the swap partner.
+    const auto monitors       = currentlyEnabledMonitors();
+    const auto n_monitors     = monitors.size();
     PHLMONITOR currentMonitor = Desktop::focusState()->monitor();
     if (!currentMonitor)
         return;
@@ -216,8 +242,9 @@ void VirtualDeskManager::cycleWorkspaces() {
     // This probably requires to compute monitors position
     // in order to consistently move left/right or up/down.
     if (n_monitors == 2) {
-        int  other    = State::monitorState()->monitors()[0]->m_id == currentMonitor->m_id;
-        auto otherMon = State::monitorState()->monitors()[other];
+        if (monitors[0] != currentMonitor && monitors[1] != currentMonitor)
+            return;
+        auto otherMon = monitors[0] == currentMonitor ? monitors[1] : monitors[0];
         State::workspacePlacementController()->swapActiveWorkspaces(currentMonitor, otherMon);
 
         auto currentWorkspace = currentMonitor->m_activeWorkspace;
@@ -255,23 +282,15 @@ void VirtualDeskManager::resetAllVdesks() {
     }
 }
 
-void VirtualDeskManager::resetVdesk(const std::string& arg) {
-    int vdeskId;
-    try {
-        vdeskId = std::stoi(arg);
-    } catch (std::exception const& ex) { vdeskId = getDeskIdFromName(arg, false); }
-
-    if (vdeskId == -1) {
+bool VirtualDeskManager::resetVdesk(const std::string& arg) {
+    int vdeskId = resolveDeskId(arg, false);
+    if (vdeskId < 1 || !vdesksMap.contains(vdeskId)) {
         printLog("Reset vdesk: " + arg + " not found", Log::WARN);
-        return;
-    }
-
-    if (!vdesksMap.contains(vdeskId)) {
-        printLog("Reset vdesk: " + arg + " not found in map. This should not happen :O", Log::ERR);
-        return;
+        return false;
     }
 
     vdesksMap[vdeskId]->resetLayout();
+    return true;
 }
 
 bool VirtualDeskManager::isDeskPopulated(int vdeskId) {
@@ -286,21 +305,23 @@ bool VirtualDeskManager::isDeskPopulated(int vdeskId) {
     return false;
 }
 
-bool VirtualDeskManager::isWorkspaceOwnedByOtherVdesk(WORKSPACEID workspaceId, int vdeskId) {
-    // The active vdesk keeps recording its own workspaces (echo from
-    // applyCurrentVDesk/cycleWorkspaces), even if a duplicate exists already.
-    if (vdesksMap.contains(vdeskId) && vdesksMap[vdeskId] && vdesksMap[vdeskId]->isWorkspaceOnActiveLayout(workspaceId))
-        return false;
-
+int VirtualDeskManager::workspaceOwner(WORKSPACEID workspaceId) {
     // Non-mutating check: deliberately NOT calling activeLayout(conf), since it
     // would rewrite layouts through checkAndAdaptLayout.
+    const auto& active = activeVdesk();
+    if (active && active->isWorkspaceOnActiveLayout(workspaceId))
+        return active->id;
+
+    int owner = -1;
     for (const auto& [id, vdesk] : vdesksMap) {
-        if (id == vdeskId || !vdesk)
-            continue;
-        if (vdesk->isWorkspaceOnActiveLayout(workspaceId))
-            return true;
+        if (vdesk && vdesk->isWorkspaceOnActiveLayout(workspaceId) && (owner == -1 || id < owner))
+            owner = id;
     }
-    return false;
+    return owner;
+}
+
+bool VirtualDeskManager::isApplying() const {
+    return m_applying > 0;
 }
 
 std::vector<int> VirtualDeskManager::getValidDeskIds() {
@@ -316,30 +337,95 @@ std::vector<int> VirtualDeskManager::getValidDeskIds() {
     return ids;
 }
 
-int VirtualDeskManager::cycleDeskId(bool forward, bool allowCycle) {
-    auto ids = getValidDeskIds();
-    if (ids.empty())
-        return activeVdesk()->id;
+int VirtualDeskManager::relativeDeskId(int delta, bool cycle, bool create, int max) {
     const int currentId = activeVdesk()->id;
-    auto it = std::find(ids.begin(), ids.end(), currentId);
+    if (delta == 0)
+        return currentId;
+
+    if (create) {
+        const long target = std::min(static_cast<long>(currentId) + delta, static_cast<long>(MAX_VDESK_ID));
+        if (max > 0) {
+            if (currentId > max) {
+                // Already out of range: only moving down, or wrapping, gets back into it.
+                if (target <= max)
+                    return target >= 1 ? target : (cycle ? max : 1);
+                return cycle ? 1 : currentId;
+            }
+            if (cycle)
+                return static_cast<int>(((target - 1) % max + max) % max + 1);
+            return static_cast<int>(std::clamp(target, 1L, static_cast<long>(max)));
+        }
+        if (target >= 1)
+            return static_cast<int>(target);
+        if (!cycle)
+            return 1;
+        // Wrapping below vdesk 1: continue from the end of the existing vdesks.
+    }
+
+    auto ids = getValidDeskIds();
+    if (max > 0)
+        std::erase_if(ids, [&](int id) { return id > max && id != currentId; });
+    auto it  = std::find(ids.begin(), ids.end(), currentId);
     if (it == ids.end())
         return currentId;
-    if (forward) {
-        if (++it == ids.end())
-            return allowCycle ? ids.front() : currentId;
-        return *it;
+
+    const long n      = static_cast<long>(ids.size());
+    long       target = (it - ids.begin()) + delta;
+    if (cycle)
+        target = ((target % n) + n) % n;
+    else
+        target = std::clamp(target, 0L, n - 1);
+    return ids[target];
+}
+
+std::optional<SVdeskInfo> VirtualDeskManager::deskInfo(int vdeskId) {
+    if (!vdesksMap.contains(vdeskId)) {
+        if (!vdeskNamesMap.contains(vdeskId))
+            return std::nullopt;
+        // Configured in `names`, but never visited yet.
+        return SVdeskInfo{.id = vdeskId, .name = vdeskNamesMap[vdeskId], .active = false, .windows = 0, .workspaces = {}};
     }
-    if (it == ids.begin())
-        return allowCycle ? ids.back() : currentId;
-    return *--it;
+
+    auto&      desk = vdesksMap[vdeskId];
+    SVdeskInfo info{.id = vdeskId, .name = desk->name, .active = activeVdesk().get() == desk.get(), .windows = 0, .workspaces = {}};
+    for (auto const& [_, workspaceId] : desk->activeLayout(conf)) {
+        auto workspace = State::workspaceState()->query().numbered(Workspace::SWorkspaceNumberedID{workspaceId}).run();
+        if (workspace)
+            info.windows += workspace->getWindowCount();
+        info.workspaces.push_back(workspaceId);
+    }
+    std::sort(info.workspaces.begin(), info.workspaces.end());
+    return info;
 }
 
-int VirtualDeskManager::prevDeskId(bool backwardCycle) {
-    return cycleDeskId(false, backwardCycle);
+std::vector<SVdeskInfo> VirtualDeskManager::deskInfos() {
+    std::vector<int> ids;
+    for (const auto& [id, _] : vdesksMap)
+        ids.push_back(id);
+    for (const auto& [id, _] : vdeskNamesMap) {
+        if (!vdesksMap.contains(id))
+            ids.push_back(id);
+    }
+    std::sort(ids.begin(), ids.end());
+
+    std::vector<SVdeskInfo> infos;
+    for (int id : ids) {
+        if (auto info = deskInfo(id))
+            infos.push_back(*info);
+    }
+    return infos;
 }
 
-int VirtualDeskManager::nextDeskId(bool cycle) {
-    return cycleDeskId(true, cycle);
+std::vector<SLayoutEntry> VirtualDeskManager::layoutInfo(int vdeskId) {
+    std::vector<SLayoutEntry> entries;
+    if (!vdesksMap.contains(vdeskId))
+        return entries;
+    for (const auto& [desc, workspaceId] : vdesksMap[vdeskId]->activeLayout(conf)) {
+        auto mon = findMonitorByDesc(desc);
+        entries.push_back(SLayoutEntry{.monitor = mon ? mon->m_name : desc, .description = desc, .monitorId = mon ? (int64_t)mon->m_id : -1, .workspace = workspaceId});
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.workspace < b.workspace; });
+    return entries;
 }
 
 std::shared_ptr<VirtualDesk> VirtualDeskManager::getOrCreateVdesk(int vdeskId) {
