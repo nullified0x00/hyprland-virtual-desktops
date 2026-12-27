@@ -99,7 +99,7 @@ Older function names still work, see [Deprecated functions](#deprecated-function
   local ok, err = vd.movetodesk(3)
   if not ok then hl.notification.create({ text = err, duration = 3000 }) end
   ```
-- **Plugins load after Hyprland first reads your config.** On that first pass `hl.plugin.virtual_desktops` doesn't exist yet, so wrap code that runs at config time (not inside keybind callbacks) in `if hl.plugin.virtual_desktops then ... end`. The plugin reloads the config once it's loaded, so the code then runs.
+- **Plugins load after Hyprland first reads your config.** On that first pass `hl.plugin.virtual_desktops` doesn't exist yet, so wrap code that runs at config time (not inside keybind callbacks) in `if hl.plugin.virtual_desktops then ... end`. The plugin reloads the config once it's loaded, so the code then runs. Don't guard `hl.plugin.load` itself, though: it must run on every pass, or Hyprland gets stuck loading and unloading the plugin (see [Loading order](../README.md#loading-order-with-the-lua-config)).
 
 <br>
 

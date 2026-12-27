@@ -156,6 +156,17 @@ hl.permission({ binary = "/usr/(bin|local/bin)/hyprpm", type = "plugin", mode = 
 
 Hyprland loads plugins after it first reads your config. On that first pass, `hl.plugin.virtual_desktops` doesn't exist yet, so wrap calls to the plugin that run while the config loads in `if hl.plugin.virtual_desktops then ... end`. Calls inside keybind callbacks don't need this. Once the plugin is loaded, it reloads the config, and the wrapped calls run then. See the [Lua API conventions](docs/lua-api.md#conventions).
 
+> [!CAUTION]
+> **Never guard `hl.plugin.load` itself.** It must run on every config pass: Hyprland unloads any plugin that a pass doesn't load. With `if not hl.plugin.virtual_desktops then hl.plugin.load(...) end`, each pass flips the plugin between loaded and unloaded, and every load reloads the config again. Hyprland gets stuck in that loop, with a black screen.
+>
+> ```lua
+> hl.plugin.load("/absolute/path/to/virtual-desktops.so")     -- always, unguarded
+>
+> if hl.plugin.virtual_desktops then                          -- only the calls to the plugin
+>     hl.plugin.virtual_desktops.set_names({ "coding", "web" })
+> end
+> ```
+
 ---
 
 <br>
