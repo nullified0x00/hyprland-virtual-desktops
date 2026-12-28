@@ -21,7 +21,7 @@ The examples below use `vd` as a short name for `hl.plugin.virtual_desktops`. A 
 
 - [Lua functions](#lua-functions): every function at a glance
   - [Conventions](#conventions): arguments and return values
-- [Switching vdesks](#switching-vdesks-1): [`vdesk`](#vdeskdesk) · [`lastdesk`](#lastdesk) · [`nextdesk`](#nextdeskopts) · [`prevdesk`](#prevdeskopts)
+- [Switching vdesks](#switching-vdesks-1): [`vdesk`](#vdeskdesk) · [`lastdesk`](#lastdeskopts) · [`nextdesk`](#nextdeskopts) · [`prevdesk`](#prevdeskopts)
 - [Moving windows](#moving-windows-1): [`movetodesk`](#movetodeskdesk-opts) · [`movetolastdesk`](#movetolastdeskopts) · [`movetonextdesk`](#movetonextdeskopts) · [`movetoprevdesk`](#movetoprevdeskopts)
 - [Querying state](#querying-state-1): [`get_active_vdesk`](#get_active_vdesk) · [`get_last_vdesk`](#get_last_vdesk) · [`get_vdesk`](#get_vdeskdesk) · [`get_vdesks`](#get_vdesks) · [`get_layout`](#get_layoutdesk) · [`get_windows`](#get_windowsdesk) · [`get_monitors`](#get_monitors) · [`get_config`](#get_config) · [`get_version`](#get_version) · [vdesk table](#vdesk-table) · [layout table](#layout-table)
 - [Configuration](#configuration-1): [`set_names`](#set_namesnames) · [`get_names`](#get_names) · [`stickyrule`](#stickyrulerule) · [`get_stickyrules`](#get_stickyrules) · [`vdeskreset`](#vdeskresetdesk)
@@ -45,7 +45,7 @@ See [Conventions](#conventions) for what `desk`, `opts` and `window` accept and 
 | Function | Description |
 | -------- | ----------- |
 | [`vdesk(desk)`](#vdeskdesk) | Switch to a vdesk |
-| [`lastdesk()`](#lastdesk) | Switch to the last visited vdesk |
+| [`lastdesk(opts?)`](#lastdeskopts) | Switch to the last visited vdesk |
 | [`nextdesk(opts?)`](#nextdeskopts) | Switch to the next vdesk |
 | [`prevdesk(opts?)`](#prevdeskopts) | Switch to the previous vdesk |
 
@@ -133,14 +133,21 @@ vd.vdesk("coding")
 <br>
 <br>
 
-### `lastdesk()`
+### `lastdesk(opts?)`
 
 Switch back to the last visited vdesk. Returns `false, message` if you haven't switched vdesks yet.
+
+#### Options
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `populated` | boolean | `false` | Skip vdesks that have no windows: go to the most recently visited vdesk that has windows. Returns `false, message` if there is none. |
 
 #### Example usage
 
 ```lua
 hl.bind("SUPER + Tab", function() vd.lastdesk() end)
+hl.bind("SUPER + SHIFT + Tab", function() vd.lastdesk({ populated = true }) end)
 ```
 
 <br>
@@ -156,7 +163,8 @@ Switch to the next vdesk.
 | ------ | ---- | ------- | ----------- |
 | `step` | integer ≥ 1 | `1` | How many vdesks to move by. |
 | `cycle` | boolean | `false` | Wrap around at the ends: after the last vdesk comes the first one, and before the first one comes the last one. Without it, the move stops at the first/last vdesk. |
-| `create` | boolean | `false` | Count vdesks by id (1, 2, 3, ...), creating the ones that don't exist yet. Without it, only vdesks that already exist are visited (skipping empty ones if [`cycle_populated_only`](../README.md#configuration-values) is set). |
+| `create` | boolean | `false` | Count vdesks by id (1, 2, 3, ...), creating the ones that don't exist yet. Without it, only vdesks that already exist are visited. |
+| `populated` | boolean | [`cycle_populated_only`](../README.md#configuration-values) | Skip existing vdesks that have no windows (the active vdesk is always reachable). `create` counts by id instead, so it ignores this, except when [`prevdesk`](#prevdeskopts) wraps from vdesk 1. |
 | `max` | integer ≥ 1 | none | The highest vdesk id to go to. With `create`, the move stops at vdesk `max` instead of creating vdesk `max + 1`, or wraps to vdesk 1 if `cycle` is set. Without `create`, existing vdesks above `max` are skipped. |
 
 How the options combine:
@@ -173,6 +181,7 @@ vd.nextdesk()                  -- next existing vdesk, stop at the last one
 vd.nextdesk({ cycle = true })  -- next existing vdesk, wrap to the first one
 vd.nextdesk({ create = true }) -- vdesk id + 1, creating it if needed
 vd.nextdesk({ step = 3 })      -- skip ahead three vdesks
+vd.nextdesk({ cycle = true, populated = true }) -- next vdesk that has windows
 
 -- vdesk id + 1, creating it if needed, but never past vdesk 10:
 vd.nextdesk({ create = true, max = 10 })                -- stop at vdesk 10
@@ -188,7 +197,7 @@ Switch to the previous vdesk.
 
 #### Options
 
-Same as [`nextdesk`](#nextdeskopts): `step`, `cycle`, `create` and `max`. Going back, `create` stops at vdesk 1; with `cycle = true` as well, going back from vdesk 1 wraps to the last existing vdesk, or to vdesk `max` if it is set.
+Same as [`nextdesk`](#nextdeskopts): `step`, `cycle`, `create`, `populated` and `max`. Going back, `create` stops at vdesk 1; with `cycle = true` as well, going back from vdesk 1 wraps to the last existing vdesk (the last one with windows if `populated` is set), or to vdesk `max` if it is set.
 
 #### Example usage
 
@@ -263,7 +272,7 @@ Move a window to the next vdesk.
 
 #### Options
 
-`window` and `follow` as for [`movetodesk`](#movetodeskdesk-opts), plus `step`, `cycle`, `create` and `max` as for [`nextdesk`](#nextdeskopts).
+`window` and `follow` as for [`movetodesk`](#movetodeskdesk-opts), plus `step`, `cycle`, `create`, `populated` and `max` as for [`nextdesk`](#nextdeskopts).
 
 #### Example usage
 
@@ -315,7 +324,7 @@ print(desk.id, desk.name, desk.windows)
 
 ### `get_last_vdesk()`
 
-Returns the last visited vdesk (where [`lastdesk()`](#lastdesk) would take you), as a [vdesk table](#vdesk-table), or `nil` if you haven't switched vdesks yet.
+Returns the last visited vdesk (where [`lastdesk()`](#lastdeskopts) would take you), as a [vdesk table](#vdesk-table), or `nil` if you haven't switched vdesks yet.
 
 #### Example usage
 

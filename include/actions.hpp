@@ -8,9 +8,10 @@ namespace Actions {
     // Switch to `desk` (id or name). Switching to the active vdesk cycles
     // workspaces between monitors if `cycleworkspaces` is enabled.
     SDispatchResult switchDesk(const std::string& desk);
-    SDispatchResult lastDesk();
-    // See VirtualDeskManager::relativeDeskId for `cycle`/`create`/`max` semantics.
-    SDispatchResult relativeDesk(int delta, bool cycle, bool create, int max = 0);
+    // Switch to the last visited vdesk (with `populated`, the last visited one that has windows).
+    SDispatchResult lastDesk(bool populated = false);
+    // See VirtualDeskManager::relativeDeskId for `cycle`/`create`/`populated`/`max` semantics.
+    SDispatchResult relativeDesk(int delta, bool cycle, bool create, bool populated, int max = 0);
     // Move `window` (selector, empty = focused window) to vdesk `vdeskId`,
     // switching to it if `follow` is set.
     SDispatchResult moveToDesk(int vdeskId, const std::string& window, bool follow);

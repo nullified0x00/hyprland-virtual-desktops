@@ -191,21 +191,28 @@ namespace {
         return pushResult(L, Actions::switchDesk(checkDesk(L, 1)));
     }
 
-    // lastdesk()
-    int luaLastDesk(lua_State* L) {
-        return pushResult(L, Actions::lastDesk());
+    // `populated` option of the relative vdesk functions, defaulting to `cycle_populated_only`.
+    bool optPopulatedField(lua_State* L, int table) {
+        return optBoolField(L, table, "populated", config.cyclePopulatedOnly->value());
     }
 
-    // nextdesk({ step, cycle, create }) / prevdesk(...)
+    // lastdesk({ populated })
+    int luaLastDesk(lua_State* L) {
+        const int opts = optTable(L, 1);
+        return pushResult(L, Actions::lastDesk(optBoolField(L, opts, "populated", false)));
+    }
+
+    // nextdesk({ step, cycle, create, populated, max }) / prevdesk(...)
     // Deprecated cyclevdesks/backcyclevdesks are the same with cycle = true.
     template <int DIRECTION, bool DEFAULT_CYCLE>
     int luaRelativeDesk(lua_State* L) {
-        const int  opts   = optTable(L, 1);
-        const int  step   = optStepField(L, opts);
-        const bool cycle  = optBoolField(L, opts, "cycle", DEFAULT_CYCLE);
-        const bool create = optBoolField(L, opts, "create", false);
-        const int  max    = optMaxField(L, opts);
-        return pushResult(L, Actions::relativeDesk(DIRECTION * step, cycle, create, max));
+        const int  opts      = optTable(L, 1);
+        const int  step      = optStepField(L, opts);
+        const bool cycle     = optBoolField(L, opts, "cycle", DEFAULT_CYCLE);
+        const bool create    = optBoolField(L, opts, "create", false);
+        const bool populated = optPopulatedField(L, opts);
+        const int  max       = optMaxField(L, opts);
+        return pushResult(L, Actions::relativeDesk(DIRECTION * step, cycle, create, populated, max));
     }
 
     // movetodesk(desk, { window, follow })
@@ -231,15 +238,15 @@ namespace {
     int luaMoveToLastDesk(lua_State* L) {
         // Legacy form: movetolastdesk("title:kitty")
         if (lua_type(L, 1) == LUA_TSTRING)
-            return pushResult(L, Actions::moveToDesk(manager->lastDesk, trim(lua_tostring(L, 1)), DEFAULT_FOLLOW));
+            return pushResult(L, Actions::moveToDesk(manager->lastDeskId(), trim(lua_tostring(L, 1)), DEFAULT_FOLLOW));
 
         const int  opts   = optTable(L, 1);
         const auto window = optStringField(L, opts, "window");
         const bool follow = optBoolField(L, opts, "follow", DEFAULT_FOLLOW);
-        return pushResult(L, Actions::moveToDesk(manager->lastDesk, window, follow));
+        return pushResult(L, Actions::moveToDesk(manager->lastDeskId(), window, follow));
     }
 
-    // movetonextdesk({ window, follow, step, cycle, create }) / movetoprevdesk(...)
+    // movetonextdesk({ window, follow, step, cycle, create, populated, max }) / movetoprevdesk(...)
     // Deprecated *silent variants are the same with follow = false.
     template <int DIRECTION, bool DEFAULT_FOLLOW>
     int luaMoveToRelativeDesk(lua_State* L) {
@@ -247,17 +254,18 @@ namespace {
         if (lua_type(L, 1) == LUA_TSTRING) {
             std::string arg   = lua_tostring(L, 1);
             const bool  cycle = extractBool(arg);
-            return pushResult(L, Actions::moveToDesk(manager->relativeDeskId(DIRECTION, cycle, false), trim(arg), DEFAULT_FOLLOW));
+            return pushResult(L, Actions::moveToDesk(manager->relativeDeskId(DIRECTION, cycle, false, config.cyclePopulatedOnly->value()), trim(arg), DEFAULT_FOLLOW));
         }
 
-        const int  opts   = optTable(L, 1);
-        const auto window = optStringField(L, opts, "window");
-        const bool follow = optBoolField(L, opts, "follow", DEFAULT_FOLLOW);
-        const int  step   = optStepField(L, opts);
-        const bool cycle  = optBoolField(L, opts, "cycle", false);
-        const bool create = optBoolField(L, opts, "create", false);
-        const int  max    = optMaxField(L, opts);
-        return pushResult(L, Actions::moveToDesk(manager->relativeDeskId(DIRECTION * step, cycle, create, max), window, follow));
+        const int  opts      = optTable(L, 1);
+        const auto window    = optStringField(L, opts, "window");
+        const bool follow    = optBoolField(L, opts, "follow", DEFAULT_FOLLOW);
+        const int  step      = optStepField(L, opts);
+        const bool cycle     = optBoolField(L, opts, "cycle", false);
+        const bool create    = optBoolField(L, opts, "create", false);
+        const bool populated = optPopulatedField(L, opts);
+        const int  max       = optMaxField(L, opts);
+        return pushResult(L, Actions::moveToDesk(manager->relativeDeskId(DIRECTION * step, cycle, create, populated, max), window, follow));
     }
 
     // vdeskreset(desk?)
@@ -404,7 +412,8 @@ namespace {
 
     // get_last_vdesk() -> desk | nil
     int luaGetLastVdesk(lua_State* L) {
-        auto info = manager->lastDesk > 0 ? manager->deskInfo(manager->lastDesk) : std::nullopt;
+        const int last = manager->lastDeskId();
+        auto      info = last > 0 ? manager->deskInfo(last) : std::nullopt;
         if (!info) {
             lua_pushnil(L);
             return 1;

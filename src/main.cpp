@@ -107,15 +107,16 @@ SDispatchResult Actions::switchDesk(const std::string& desk) {
     return {};
 }
 
-SDispatchResult Actions::lastDesk() {
-    if (manager->lastDesk < 1)
-        return fail("there is no last visited vdesk");
-    manager->lastVisitedDesk();
+SDispatchResult Actions::lastDesk(bool populated) {
+    const int vdeskId = manager->lastDeskId(populated);
+    if (vdeskId < 1)
+        return fail(populated ? "there is no last visited vdesk with windows" : "there is no last visited vdesk");
+    manager->switchToDesk(vdeskId);
     return {};
 }
 
-SDispatchResult Actions::relativeDesk(int delta, bool cycle, bool create, int max) {
-    manager->switchToDesk(manager->relativeDeskId(delta, cycle, create, max));
+SDispatchResult Actions::relativeDesk(int delta, bool cycle, bool create, bool populated, int max) {
+    manager->switchToDesk(manager->relativeDeskId(delta, cycle, create, populated, max));
     return {};
 }
 

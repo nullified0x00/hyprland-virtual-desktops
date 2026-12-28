@@ -52,8 +52,9 @@ void VirtualDeskManager::changeActiveDesk(int vdeskId, bool apply) {
 
     getOrCreateVdesk(vdeskId);
     const int previous = activeVdesk()->id;
-    lastDesk           = previous;
-    m_activeDeskKey    = vdeskId;
+    std::erase_if(m_visited, [&](int id) { return id == vdeskId || id == previous; });
+    m_visited.insert(m_visited.begin(), previous);
+    m_activeDeskKey = vdeskId;
     if (apply)
         applyCurrentVDesk();
     if (onActiveDeskChanged)
@@ -66,12 +67,12 @@ void VirtualDeskManager::switchToDesk(int vdeskId) {
     changeActiveDesk(vdeskId, true);
 }
 
-void VirtualDeskManager::lastVisitedDesk() {
-    if (lastDesk == -1) {
-        printLog("There's no last desk");
-        return;
+int VirtualDeskManager::lastDeskId(bool populated) {
+    for (int id : m_visited) {
+        if (!populated || isDeskPopulated(id))
+            return id;
     }
-    changeActiveDesk(lastDesk, true);
+    return -1;
 }
 
 void VirtualDeskManager::applyCurrentVDesk() {
@@ -324,9 +325,8 @@ bool VirtualDeskManager::isApplying() const {
     return m_applying > 0;
 }
 
-std::vector<int> VirtualDeskManager::getValidDeskIds() {
+std::vector<int> VirtualDeskManager::getValidDeskIds(bool populatedOnly) {
     const int currentId = activeVdesk()->id;
-    const bool populatedOnly = config.cyclePopulatedOnly->value();
     std::vector<int> ids;
     ids.reserve(vdesksMap.size());
     for (const auto& [id, _] : vdesksMap) {
@@ -337,7 +337,7 @@ std::vector<int> VirtualDeskManager::getValidDeskIds() {
     return ids;
 }
 
-int VirtualDeskManager::relativeDeskId(int delta, bool cycle, bool create, int max) {
+int VirtualDeskManager::relativeDeskId(int delta, bool cycle, bool create, bool populated, int max) {
     const int currentId = activeVdesk()->id;
     if (delta == 0)
         return currentId;
@@ -362,7 +362,7 @@ int VirtualDeskManager::relativeDeskId(int delta, bool cycle, bool create, int m
         // Wrapping below vdesk 1: continue from the end of the existing vdesks.
     }
 
-    auto ids = getValidDeskIds();
+    auto ids = getValidDeskIds(populated);
     if (max > 0)
         std::erase_if(ids, [&](int id) { return id > max && id != currentId; });
     auto it  = std::find(ids.begin(), ids.end(), currentId);

@@ -29,7 +29,6 @@ class VirtualDeskManager {
   public:
     VirtualDeskManager();
     std::unordered_map<int, std::shared_ptr<VirtualDesk>> vdesksMap;
-    int                                                   lastDesk      = -1;
     std::unordered_map<int, std::string>                  vdeskNamesMap = {{1, "1"}};
     RememberLayoutConf                                    conf;
     // Called after the active vdesk changed (and was applied): (new id, previous id).
@@ -40,7 +39,6 @@ class VirtualDeskManager {
     // Like changeActiveDesk(id, true), but does nothing (in particular, does
     // not cycle workspaces) when `id` is already the active vdesk.
     void                                                  switchToDesk(int vdeskId);
-    void                                                  lastVisitedDesk();
     void                                                  applyCurrentVDesk();
     // Moves `window` (a Hyprland window selector, empty = focused window) to
     // vdesk `vdeskId`. Returns false if there is no window to move.
@@ -62,7 +60,12 @@ class VirtualDeskManager {
     //   within 1..max if `cycle` is set, otherwise they stop at `max`; without
     //   `create`, existing vdesks above `max` are skipped. If the active vdesk
     //   is already above `max`, moving up stays put (or wraps to vdesk 1).
-    int                                                   relativeDeskId(int delta, bool cycle, bool create, int max = 0);
+    // populated: skip existing vdesks that have no windows (the active one
+    //   stays reachable). With `create`, only used when wrapping below vdesk 1.
+    int                                                   relativeDeskId(int delta, bool cycle, bool create, bool populated, int max = 0);
+    // The most recently visited vdesk other than the active one, or -1. With
+    // `populated`, the most recent one that has windows.
+    int                                                   lastDeskId(bool populated = false);
     int                                                   getDeskIdFromName(const std::string& name, bool createIfNotFound = true);
     // Resolves a vdesk given by id or name. Returns -1 if it cannot be
     // resolved (and `createIfNotFound` is false, for names).
@@ -85,7 +88,9 @@ class VirtualDeskManager {
     int                               m_applying      = 0;
     void                              cycleWorkspaces();
     std::shared_ptr<VirtualDesk>      getOrCreateVdesk(int vdeskId);
-    std::vector<int>                  getValidDeskIds();
+    // Visited vdesks, most recent first, never containing the active one.
+    std::vector<int>                  m_visited;
+    std::vector<int>                  getValidDeskIds(bool populated);
     PHLMONITOR                        getFocusedMonitor();
 };
 
